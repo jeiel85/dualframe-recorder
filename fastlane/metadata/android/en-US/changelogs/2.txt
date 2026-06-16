@@ -1,0 +1,4 @@
+Initial official release of DualFrame Recorder.
+- Capture 16:9 landscape and 9:16 portrait videos simultaneously with a single recording.
+- Fully on-device processing guarantees video and audio data never leave the device.
+- Clean UI focused on functionality, free of ads and tracking SDKs.
