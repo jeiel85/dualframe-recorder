@@ -1,0 +1,6 @@
+{
+  "name": "DualFrame Recorder",
+  "description": "한 번의 촬영으로 16:9 가로 버전과 9:16 세로 버전을 동시에 저장하는 독립적인 로컬 카메라 유틸리티 앱",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
