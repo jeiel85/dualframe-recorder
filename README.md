@@ -51,7 +51,7 @@
 | `applicationId` | `com.dualframe.recorder` |
 | `minSdk` | 26 (Android 8.0 Oreo) |
 | `targetSdk` | 36 |
-| `versionName` | 1.1.0 |
+| `versionName` | 1.1.1 |
 
 ## 빌드 및 실행
 
