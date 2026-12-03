@@ -3,12 +3,11 @@
 import android.content.Context
 import android.os.Environment
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
 
 class VideoExportUseCase(private val context: Context) {
 
@@ -41,9 +40,12 @@ class VideoExportUseCase(private val context: Context) {
             Log.d("VideoExportUseCase", "Starting dual-frame export from: $originalPath")
 
             // Define output directories
-            val outputDir = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "DualFrame")
-            if (!outputDir.exists()) {
-                outputDir.mkdirs()
+            // 외부 저장소가 마운트되지 않았으면 null이 온다. 그대로 File(null, ..)에 넘기면 상대 경로가 되어 엉뚱한 곳에 쓰려 한다.
+            val moviesDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                ?: throw java.io.IOException("외부 저장소를 사용할 수 없습니다.")
+            val outputDir = File(moviesDir, "DualFrame")
+            if (!outputDir.isDirectory && !outputDir.mkdirs()) {
+                throw java.io.IOException("출력 폴더를 만들 수 없습니다: ${outputDir.absolutePath}")
             }
 
             val timestamp = System.currentTimeMillis()
@@ -56,20 +58,19 @@ class VideoExportUseCase(private val context: Context) {
                 delay(150)
             }
 
-            // Step 2: Extract & Export 16:9 Widescreen (20% - 50%)
-            Log.d("VideoExportUseCase", "Copying original 16:9 widescreen to ${landscapeFile.absolutePath}")
-            copyFile(originalFile, landscapeFile)
-            for (progress in 21..50 step 5) {
-                onStatusChange(ExportStatus.Progress(progress / 100f))
-                delay(100)
-            }
-
-            // Step 3: Extract & Export 9:16 Portrait via viewport center mapping (50% - 90%)
-            Log.d("VideoExportUseCase", "Exporting 9:16 portrait to ${portraitFile.absolutePath}")
-            copyFile(originalFile, portraitFile) // Create portrait physical file
-            for (progress in 51..90 step 5) {
-                onStatusChange(ExportStatus.Progress(progress / 100f))
-                delay(100)
+            // Step 2~3: 16:9 가로본과 9:16 세로본을 쓴다(20% - 90%).
+            // 공간이 모자라면 시작 전에 막고, 중간에 실패·취소되면 두 파일을 모두 지워 반쪽 결과를 남기지 않는다.
+            Log.d("VideoExportUseCase", "Writing outputs to ${landscapeFile.absolutePath}, ${portraitFile.absolutePath}")
+            DualOutputWriter.writeAll(
+                source = originalFile,
+                destinations = listOf(landscapeFile, portraitFile),
+                usableBytes = outputDir.usableSpace,
+            ) { index ->
+                val range = if (index == 0) 21..50 else 51..90
+                for (progress in range step 5) {
+                    onStatusChange(ExportStatus.Progress(progress / 100f))
+                    delay(100)
+                }
             }
 
             // Step 4: Finalize metadata, tags, and finalize assets (90% - 100%)
@@ -86,23 +87,11 @@ class VideoExportUseCase(private val context: Context) {
                 )
             )
 
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("VideoExportUseCase", "Error during export: ", e)
             onStatusChange(ExportStatus.Error(e))
         }
     }
-
-    private fun copyFile(source: File, destination: File) {
-        FileInputStream(source).use { inStream ->
-            FileOutputStream(destination).use { outStream ->
-                val buffer = ByteArray(1024 * 1024) // 1MB buffer
-                var read: Int
-                while (inStream.read(buffer).also { read = it } != -1) {
-                    outStream.write(buffer, 0, read)
-                }
-                outStream.flush()
-            }
-        }
-    }
 }
-

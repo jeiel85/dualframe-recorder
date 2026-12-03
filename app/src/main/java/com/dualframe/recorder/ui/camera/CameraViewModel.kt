@@ -16,6 +16,7 @@ import androidx.lifecycle.viewModelScope
 import com.dualframe.recorder.data.AppDatabase
 import com.dualframe.recorder.data.SessionRepository
 import com.dualframe.recorder.data.SettingsRepository
+import com.dualframe.recorder.domain.RecordingOutcome
 import com.dualframe.recorder.domain.RecordingSession
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -45,6 +46,10 @@ class CameraViewModel(
     private var activeRecording: Recording? = null
     private var timerJob: Job? = null
     private var currentRecordingFile: File? = null
+
+    // 녹화 시작 실패·중단 같은 안내 문구(화면에서 한 번 보여 주고 consumeRecordingMessage로 지운다)
+    private val _recordingMessage = MutableStateFlow<String?>(null)
+    val recordingMessage: StateFlow<String?> = _recordingMessage.asStateFlow()
 
     // For navigation after record completes
     private val _navigationTrigger = MutableStateFlow<Pair<Long, String>?>(null)
@@ -79,27 +84,57 @@ class CameraViewModel(
         val fileOutputOptions = FileOutputOptions.Builder(outputFile).build()
 
         val recorderOutput = videoCapture.output
-        activeRecording = recorderOutput.prepareRecording(context, fileOutputOptions)
-            .withAudioEnabled()
-            .start(ContextCompat.getMainExecutor(context)) { recordEvent ->
-                when (recordEvent) {
-                    is VideoRecordEvent.Start -> {
-                        _isRecording.value = true
-                        _recordingDurationSeconds.value = 0
-                        startTimer()
-                    }
-                    is VideoRecordEvent.Finalize -> {
-                        _isRecording.value = false
-                        stopTimer()
-                        if (!recordEvent.hasError()) {
-                            Log.d("CameraViewModel", "Video saved successfully to Cache: ${outputFile.absolutePath}")
-                            handleFinishedRecording(outputFile)
-                        } else {
-                            Log.e("CameraViewModel", "Video recording error code: ${recordEvent.error}")
+        activeRecording = try {
+            recorderOutput.prepareRecording(context, fileOutputOptions)
+                .withAudioEnabled()
+                .start(ContextCompat.getMainExecutor(context)) { recordEvent ->
+                    when (recordEvent) {
+                        is VideoRecordEvent.Start -> {
+                            _isRecording.value = true
+                            _recordingDurationSeconds.value = 0
+                            startTimer()
                         }
+                        is VideoRecordEvent.Finalize -> onRecordingFinalized(recordEvent, outputFile)
                     }
                 }
+        } catch (e: RuntimeException) {
+            // 마이크 권한이 회수됐거나(SecurityException) 이미 다른 녹화가 진행 중이면(IllegalStateException) 여기서 던진다.
+            Log.e("CameraViewModel", "Failed to start recording", e)
+            outputFile.delete()
+            currentRecordingFile = null
+            _recordingMessage.value = "녹화를 시작하지 못했습니다: ${e.message ?: e.javaClass.simpleName}"
+            null
+        }
+    }
+
+    private fun onRecordingFinalized(event: VideoRecordEvent.Finalize, outputFile: File) {
+        _isRecording.value = false
+        stopTimer()
+        activeRecording = null
+        currentRecordingFile = null
+
+        val errorCode = event.error
+        _recordingMessage.value = RecordingOutcome.userMessage(errorCode)
+        // 백그라운드 전환(ERROR_SOURCE_INACTIVE)·저장 공간 부족 등으로 끊긴 녹화도 파일은 정상이라 세션으로 살린다.
+        if (RecordingOutcome.isOutputUsable(errorCode) && outputFile.length() > 0L) {
+            if (errorCode != VideoRecordEvent.Finalize.ERROR_NONE) {
+                Log.w("CameraViewModel", "Recording interrupted (error $errorCode), keeping partial file", event.cause)
             }
+            val durationMs = RecordingOutcome.durationMs(event.recordingStats.recordedDurationNanos)
+            handleFinishedRecording(outputFile, durationMs)
+        } else {
+            Log.e("CameraViewModel", "Video recording error code: $errorCode", event.cause)
+            // 쓰다 만 파일이 캐시에 남지 않게 지운다.
+            outputFile.delete()
+        }
+    }
+
+    fun onCameraBindFailed(e: Exception) {
+        _recordingMessage.value = "카메라를 열지 못했습니다: ${e.message ?: e.javaClass.simpleName}"
+    }
+
+    fun consumeRecordingMessage() {
+        _recordingMessage.value = null
     }
 
     fun stopVideoRecording() {
@@ -122,15 +157,16 @@ class CameraViewModel(
         timerJob = null
     }
 
-    private fun handleFinishedRecording(file: File) {
+    private fun handleFinishedRecording(file: File, recordedDurationMs: Long) {
         viewModelScope.launch {
-            val durationMs = _recordingDurationSeconds.value * 1000L
+            // 1초 단위 타이머 대신 CameraX가 잰 실제 녹화 길이를 쓴다. 값이 없으면 타이머 값으로 대신한다.
+            val durationMs = if (recordedDurationMs > 0L) recordedDurationMs else _recordingDurationSeconds.value * 1000L
             val resolution = settingsRepository.getSavedResolution()
             val fps = settingsRepository.getSavedFps()
 
             val session = RecordingSession(
                 title = "Session - " + System.currentTimeMillis().toString().takeLast(6),
-                durationMs = if (durationMs > 0) durationMs else 2000L, // Mock minimum fallback
+                durationMs = durationMs,
                 originalPath = file.absolutePath,
                 landscapePath = null,
                 portraitPath = null,
