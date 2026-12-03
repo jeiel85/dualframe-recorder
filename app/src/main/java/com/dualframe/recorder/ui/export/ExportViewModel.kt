@@ -16,13 +16,16 @@ import com.dualframe.recorder.data.AppDatabase
 import com.dualframe.recorder.data.SessionRepository
 import com.dualframe.recorder.domain.RecordingSession
 import com.dualframe.recorder.domain.VideoExportUseCase
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.IOException
 
 class ExportViewModel(
     private val sessionRepository: SessionRepository,
@@ -83,52 +86,66 @@ class ExportViewModel(
      * Copy are file into Android public Gallery via MediaStore.
      */
     fun saveToGallery(context: Context, videoPath: String?, isLandscape: Boolean) {
-        if (videoPath == null) return
-        val file = File(videoPath)
-        if (!file.exists()) return
+        val file = videoPath?.let(::File)
+        if (file == null || !file.exists()) {
+            Toast.makeText(context, "저장할 영상 파일을 찾을 수 없습니다.", Toast.LENGTH_SHORT).show()
+            return
+        }
 
         viewModelScope.launch {
             _isSavingToGallery.value = true
             try {
-                val displayName = if (isLandscape) "DualFrame_Widescreen_${System.currentTimeMillis()}" else "DualFrame_Vertical_${System.currentTimeMillis()}"
-                val contentValues = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, "$displayName.mp4")
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/DualFrame")
-                        put(MediaStore.Video.Media.IS_PENDING, 1)
-                    }
-                }
-
-                val resolver = context.contentResolver
-                val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                val uri = resolver.insert(collection, contentValues)
-
-                if (uri != null) {
-                    resolver.openOutputStream(uri).use { outputStream ->
-                        if (outputStream != null) {
-                            FileInputStream(file).use { inputStream ->
-                                inputStream.copyTo(outputStream)
-                            }
-                        }
-                    }
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        contentValues.clear()
-                        contentValues.put(MediaStore.Video.Media.IS_PENDING, 0)
-                        resolver.update(uri, contentValues, null, null)
-                    }
-
-                    Toast.makeText(context, "갤러리에 저장 완료!", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(context, "용량이 부족하거나 미디어 저장소를 사용할 수 없습니다.", Toast.LENGTH_SHORT).show()
-                }
+                // 수백 MB 영상 복사를 메인 스레드에서 하면 ANR이 나므로 IO 디스패처에서 한다.
+                withContext(Dispatchers.IO) { copyToMediaStore(context, file, isLandscape) }
+                Toast.makeText(context, "갤러리에 저장 완료!", Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e("ExportViewModel", "Saving to gallery error: ", e)
                 Toast.makeText(context, "갤러리 저장 실패: ${e.message}", Toast.LENGTH_SHORT).show()
             } finally {
                 _isSavingToGallery.value = false
             }
+        }
+    }
+
+    /**
+     * MediaStore에 항목을 만들고 영상을 복사한다. 복사 도중 실패(저장 공간 부족 등)하면 만들어 둔 항목을 지워
+     * 갤러리에 잘린 파일이나 IS_PENDING=1로 남은 유령 항목이 생기지 않게 한다.
+     */
+    private fun copyToMediaStore(context: Context, file: File, isLandscape: Boolean) {
+        val displayName = if (isLandscape) "DualFrame_Widescreen_${System.currentTimeMillis()}" else "DualFrame_Vertical_${System.currentTimeMillis()}"
+        val contentValues = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "$displayName.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/DualFrame")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, contentValues)
+            ?: throw IOException("용량이 부족하거나 미디어 저장소를 사용할 수 없습니다.")
+
+        try {
+            val outputStream = resolver.openOutputStream(uri)
+                ?: throw IOException("미디어 저장소에 쓸 수 없습니다.")
+            outputStream.use { out ->
+                FileInputStream(file).use { input -> input.copyTo(out) }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val published = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                resolver.update(uri, published, null, null)
+            }
+        } catch (t: Throwable) {
+            try {
+                resolver.delete(uri, null, null)
+            } catch (cleanup: Exception) {
+                t.addSuppressed(cleanup)
+            }
+            throw t
         }
     }
 

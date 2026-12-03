@@ -2,7 +2,9 @@
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.util.Log
 import android.util.Size
+import android.widget.Toast
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -99,7 +101,10 @@ fun CameraScreen(
                 camera.cameraControl.enableTorch(isFlashOn)
 
             } catch (e: Exception) {
-                e.printStackTrace()
+                // 다른 앱이 카메라를 쓰고 있거나 기기가 해당 렌즈·조합을 지원하지 않으면 여기로 온다.
+                Log.e("CameraScreen", "Camera bind failed", e)
+                videoCapture = null
+                viewModel.onCameraBindFailed(e)
             }
         }, ContextCompat.getMainExecutor(context))
     }
@@ -115,6 +120,15 @@ fun CameraScreen(
             } catch (e: Exception) {
                 // Suppress bind errors
             }
+        }
+    }
+
+    // 녹화 시작 실패·중단·카메라 연결 실패 안내
+    val recordingMessage by viewModel.recordingMessage.collectAsState()
+    LaunchedEffect(recordingMessage) {
+        recordingMessage?.let {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            viewModel.consumeRecordingMessage()
         }
     }
 
