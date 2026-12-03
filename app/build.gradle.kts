@@ -137,7 +137,10 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      signingConfig = signingConfigs.getByName("debugConfig")
+      // 루트에 debug.keystore가 있을 때만 그 키로 서명한다. 없으면(CI·새 체크아웃) AGP 기본 디버그 키를 쓴다.
+      if (file("${rootDir}/debug.keystore").exists()) {
+        signingConfig = signingConfigs.getByName("debugConfig")
+      }
     }
   }
   compileOptions {
